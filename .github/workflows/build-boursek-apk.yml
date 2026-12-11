@@ -1,0 +1,161 @@
+name: Boursek Android APK - Fresh Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boursek-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Test, build and verify APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.13 for source tests
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Validate Python source and run all tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -m compileall -q app/src/main/python
+          python -m unittest discover -s tests -v
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: ''
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            'platforms;android-36' \
+            'build-tools;36.0.0' \
+            'platform-tools'
+
+      - name: Install exact Gradle version (cache disabled)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+
+      - name: Print build tool versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          python --version
+          gradle --version
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0' || true
+
+      - name: Restore optional stable signing key
+        shell: bash
+        env:
+          BOURSEK_KEYSTORE_BASE64: ${{ secrets.BOURSEK_KEYSTORE_BASE64 }}
+          BOURSEK_STORE_PASSWORD: ${{ secrets.BOURSEK_STORE_PASSWORD }}
+          BOURSEK_KEY_ALIAS: ${{ secrets.BOURSEK_KEY_ALIAS }}
+          BOURSEK_KEY_PASSWORD: ${{ secrets.BOURSEK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          values=(
+            "${BOURSEK_KEYSTORE_BASE64:-}"
+            "${BOURSEK_STORE_PASSWORD:-}"
+            "${BOURSEK_KEY_ALIAS:-}"
+            "${BOURSEK_KEY_PASSWORD:-}"
+          )
+          present=0
+          for value in "${values[@]}"; do
+            if [[ -n "$value" ]]; then present=$((present + 1)); fi
+          done
+
+          if [[ "$present" -eq 0 ]]; then
+            echo 'Stable signing secrets are not configured.'
+            echo 'Gradle will use the temporary runner debug key. This APK may not update an earlier install signed by another key.'
+            exit 0
+          fi
+
+          if [[ "$present" -ne 4 ]]; then
+            echo 'ERROR: Signing secrets are incomplete. Configure all four BOURSEK_* signing secrets, or remove all four.'
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/boursek-signing.p12"
+          printf '%s' "$BOURSEK_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          echo "BOURSEK_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo 'Stable signing keystore restored in the temporary runner directory.'
+
+      - name: Build Debug APK
+        shell: bash
+        env:
+          BOURSEK_STORE_PASSWORD: ${{ secrets.BOURSEK_STORE_PASSWORD }}
+          BOURSEK_KEY_ALIAS: ${{ secrets.BOURSEK_KEY_ALIAS }}
+          BOURSEK_KEY_PASSWORD: ${{ secrets.BOURSEK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace --warning-mode all :app:assembleDebug
+
+      - name: Verify APK, align it and create checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_SOURCE='app/build/outputs/apk/debug/app-debug.apk'
+          test -s "$APK_SOURCE"
+
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$APK_SOURCE"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK_SOURCE"
+
+          mkdir -p dist
+          cp "$APK_SOURCE" 'dist/Boursek-Android-Native-0.6.3-debug.apk'
+          cd dist
+          sha256sum 'Boursek-Android-Native-0.6.3-debug.apk' \
+            > 'Boursek-Android-Native-0.6.3-debug.apk.sha256'
+          ls -lh
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Boursek-Android-Native-0.6.3-debug
+          path: |
+            dist/Boursek-Android-Native-0.6.3-debug.apk
+            dist/Boursek-Android-Native-0.6.3-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Boursek-Android-Native-0.6.3-build-diagnostics
+          path: |
+            **/build/reports/**
+            **/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
